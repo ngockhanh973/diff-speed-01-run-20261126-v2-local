@@ -2,62 +2,61 @@
 //
 // The answer is byte-identical to the reference on every input. The speed
 // comes from never running the greedy search over the whole text: the case
-// is cut into small independent pieces at points the greedy path is
-// forced to pass through, and the exact Myers search runs on each piece
-// alone. A piece is bounded on both sides by the middle of a long run of
-// consecutive single-occurrence lines that match in order in both texts.
-// Such a run cannot be skipped by any shortest script: stepping into it
-// late means deleting and re-inserting the run lines it jumps over, which
-// costs more than any saving a different resolution of a nearby ambiguity
-// could ever give back, and stepping onto its diagonal early just snakes
-// through the whole run anyway. So every shortest script, the greedy one
-// included, snakes the run from its start, and the cut in its middle is
-// safe. Lines that repeat, blocks that moved, and swapped neighbours never
-// become cuts: they are either dropped when the anchor chain is thinned to
-// an increasing subsequence, or they sit inside a piece where the exact
+// is cut into small independent pieces at points the greedy path is forced
+// to pass through, and the exact Myers search runs on each piece alone. A
+// piece is bounded on both sides by the middle of a long run of consecutive
+// single-occurrence lines that match in order in both texts. Such a run
+// cannot be skipped by any shortest script: stepping into it late means
+// deleting and re-inserting the run lines it jumps over, which costs more
+// than any saving a different resolution of a nearby ambiguity could ever
+// give back, and stepping onto its diagonal early just snakes through the
+// whole run anyway. So every shortest script, the greedy one included,
+// snakes the run from its start, and the cut in its middle is safe. Lines
+// that repeat, blocks that moved, and swapped neighbours never become
+// cuts: they are either dropped when the anchor chain is thinned to an
+// increasing subsequence, or they sit inside a piece where the exact
 // search resolves them with the reference's own tie-break.
 //
-// Lines are cut after every "\n" (a "\r" stays part of its line); a final
+// A text is cut after every "\n" (a "\r" stays part of its line); a final
 // line with no "\n" is a line too, and the empty text has no lines. The
 // search itself is the reference's: longest common prefix, then longest
 // common suffix, then the greedy forward search, deletion winning every
 // tie with an insertion, no edge diagonal pruned, every run of equal lines
 // followed to its end.
 
-const KEEP = 0;
-const DEL = 1;
-const INS = 2;
+const KEEP = 0, DEL = 1, INS = 2;
 
 // A run of matched single-occurrence lines must be at least this long to
 // hold a cut, and extra cuts inside a very long run sit at most this far
 // apart, so no piece grows long enough to matter.
-const CUT_RUN = 12;
-const CUT_STEP = 32;
+const MIN_RUN = 12;
+const RUN_STEP = 32;
 
 // One flat buffer holds every d-row of the forward search for the piece
 // currently being solved, rows packed triangle by triangle: row d starts
 // at d * (d + 1) / 2 and holds d + 1 slots, one per diagonal. It is grown,
 // keeping what it holds, whenever a piece needs more room.
-let vRows = new Int32Array(0);
-let vRoom = 0;
+let rows = new Int32Array(0);
+let room = 0;
 
-function roomFor(dMax) {
+function growRows(dMax) {
   const need = ((dMax + 1) * (dMax + 2)) >> 1;
-  if (need <= vRoom) return;
-  let size = Math.max(1024, vRoom * 2);
+  if (need <= room) return;
+  let size = Math.max(1024, room * 2);
   while (size < need) size *= 2;
   const grown = new Int32Array(size);
-  grown.set(vRows);
-  vRows = grown;
-  vRoom = size;
+  grown.set(rows);
+  rows = grown;
+  room = size;
 }
 
 /** Append a run to the parallel kind/count lists, joining it with the tail when the kind matches. */
-function pushRun(kinds, counts, kind, count) {
+function addRun(kinds, counts, kind, count) {
   if (count <= 0) return;
   const last = kinds.length - 1;
-  if (last >= 0 && kinds[last] === kind) counts[last] += count;
-  else {
+  if (last >= 0 && kinds[last] === kind) {
+    counts[last] += count;
+  } else {
     kinds.push(kind);
     counts.push(count);
   }
@@ -75,12 +74,12 @@ function pushRun(kinds, counts, kind, count) {
  * line to exist, which in the reference's -1 based positions reads as
  * x - k <= m.
  */
-function pieceRuns(a, b, a0, n, b0, m, kinds, counts) {
+function solvePiece(a, b, a0, n, b0, m, kinds, counts) {
   if (n === 0 && m === 0) return;
   let endD = -1;
   let endK = 0;
   for (let d = 0; d <= n + m; d++) {
-    roomFor(d);
+    growRows(d);
     const base = (d * (d + 1)) >> 1;
     const prev = d === 0 ? 0 : ((d - 1) * d) >> 1;
     let done = false;
@@ -90,12 +89,12 @@ function pieceRuns(a, b, a0, n, b0, m, kinds, counts) {
       if (d === 0) {
         x = 0;
       } else {
-        const delPrev = slot > 0 ? vRows[prev + slot - 1] : -1;
-        const insPrev = slot < d ? vRows[prev + slot] : -1;
+        const delPrev = slot > 0 ? rows[prev + slot - 1] : -1;
+        const insPrev = slot < d ? rows[prev + slot] : -1;
         const canDel = delPrev >= 0 && delPrev < n;
         const canIns = insPrev >= 0 && insPrev - k <= m;
         if (!canDel && !canIns) {
-          vRows[base + slot] = -1;
+          rows[base + slot] = -1;
           continue;
         }
         const delX = canDel ? delPrev + 1 : -1;
@@ -107,7 +106,7 @@ function pieceRuns(a, b, a0, n, b0, m, kinds, counts) {
         x++;
         y++;
       }
-      vRows[base + slot] = x;
+      rows[base + slot] = x;
       if (x >= n && y >= m) {
         endD = d;
         endK = k;
@@ -117,7 +116,9 @@ function pieceRuns(a, b, a0, n, b0, m, kinds, counts) {
     }
     if (done) break;
   }
-  if (endD < 0) throw new Error('diff: the search ended without reaching both ends');
+  if (endD < 0) {
+    throw new Error('diff: the search ended without reaching both ends');
+  }
 
   // Walk the stored rows backwards. At each depth the step that produced
   // the point is re-derived from the row below with the same choice rule
@@ -126,12 +127,12 @@ function pieceRuns(a, b, a0, n, b0, m, kinds, counts) {
   const revCount = [];
   let d = endD;
   let k = endK;
-  let x = vRows[((d * (d + 1)) >> 1) + ((k + d) >> 1)];
+  let x = rows[((d * (d + 1)) >> 1) + ((k + d) >> 1)];
   while (d > 0) {
     const prev = ((d - 1) * d) >> 1;
     const slot = (k + d) >> 1;
-    const delPrev = slot > 0 ? vRows[prev + slot - 1] : -1;
-    const insPrev = slot < d ? vRows[prev + slot] : -1;
+    const delPrev = slot > 0 ? rows[prev + slot - 1] : -1;
+    const insPrev = slot < d ? rows[prev + slot] : -1;
     const canDel = delPrev >= 0 && delPrev < n;
     const canIns = insPrev >= 0 && insPrev - k <= m;
     const delX = canDel ? delPrev + 1 : -1;
@@ -153,7 +154,9 @@ function pieceRuns(a, b, a0, n, b0, m, kinds, counts) {
     revKind.push(KEEP);
     revCount.push(x);
   }
-  for (let i = revKind.length - 1; i >= 0; i--) pushRun(kinds, counts, revKind[i], revCount[i]);
+  for (let i = revKind.length - 1; i >= 0; i--) {
+    addRun(kinds, counts, revKind[i], revCount[i]);
+  }
 }
 
 /**
@@ -165,12 +168,16 @@ function pieceRuns(a, b, a0, n, b0, m, kinds, counts) {
  * for cuts. A cut is never placed on a repeated line, never on a moved
  * line, and never at either end of its run.
  */
-function splitRuns(a, b, a0, n, b0, m, kinds, counts, distinct) {
+function splitAndSolve(a, b, a0, n, b0, m, kinds, counts, distinct) {
   if (n === 0 && m === 0) return;
   const cntA = new Int32Array(distinct);
   const cntB = new Int32Array(distinct);
-  for (let i = 0; i < n; i++) cntA[a[a0 + i]]++;
-  for (let j = 0; j < m; j++) cntB[b[b0 + j]]++;
+  for (let i = 0; i < n; i++) {
+    cntA[a[a0 + i]]++;
+  }
+  for (let j = 0; j < m; j++) {
+    cntB[b[b0 + j]]++;
+  }
   const posB = new Int32Array(distinct).fill(-1);
   for (let j = 0; j < m; j++) {
     const id = b[b0 + j];
@@ -199,12 +206,18 @@ function splitRuns(a, b, a0, n, b0, m, kinds, counts, distinct) {
     let hi = tails.length;
     while (lo < hi) {
       const mid = (lo + hi) >> 1;
-      if (ay[tails[mid]] < y) lo = mid + 1;
-      else hi = mid;
+      if (ay[tails[mid]] < y) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
     }
     if (lo > 0) prevIdx[t] = tails[lo - 1];
-    if (lo === tails.length) tails.push(t);
-    else tails[lo] = t;
+    if (lo === tails.length) {
+      tails.push(t);
+    } else {
+      tails[lo] = t;
+    }
   }
   const chain = [];
   let cur = tails.length === 0 ? -1 : tails[tails.length - 1];
@@ -225,9 +238,9 @@ function splitRuns(a, b, a0, n, b0, m, kinds, counts, distinct) {
       ay[chain[t]] - ay[chain[t - 1]] === 1;
     if (cont) continue;
     const len = t - runStart;
-    if (len >= CUT_RUN) {
+    if (len >= MIN_RUN) {
       let added = 0;
-      for (let s = runStart + 16; s <= runStart + len - 5; s += CUT_STEP) {
+      for (let s = runStart + 16; s <= runStart + len - 5; s += RUN_STEP) {
         cuts.push([ax[chain[s]], ay[chain[s]]]);
         added++;
       }
@@ -245,36 +258,28 @@ function splitRuns(a, b, a0, n, b0, m, kinds, counts, distinct) {
     const x1 = cuts[s][0];
     const y1 = cuts[s][1];
     if (x1 === x0 && y1 === y0) continue;
-    pieceRuns(a, b, a0 + x0, x1 - x0, b0 + y0, y1 - y0, kinds, counts);
+    solvePiece(a, b, a0 + x0, x1 - x0, b0 + y0, y1 - y0, kinds, counts);
   }
 }
 
 /** How many lines a text holds, counted without splitting it. */
-function lineCount(text) {
+function countLines(text) {
   let n = 0;
   let at = -1;
   while ((at = text.indexOf('\n', at + 1)) !== -1) n++;
-  return n + (text.length > 0 && !text.endsWith('\n') ? 1 : 0);
+  if (text.length > 0 && !text.endsWith('\n')) n++;
+  return n;
 }
 
-/** makefun-diff 1.0.0's answer for one case's input { old, new }. */
-export function run(input) {
-  if (input === null || typeof input !== 'object' || typeof input.old !== 'string' || typeof input.new !== 'string') {
-    throw new TypeError('diff: the input is { old, new }, two strings');
-  }
-  const oldText = input.old;
-  const newText = input.new;
-  if (oldText === newText) {
-    const n = lineCount(oldText);
-    return `makefun-diff/1 old=${n} new=${n} hunks=0 deleted=0 inserted=0\n`;
-  }
-
-  // Intern every line once, old then new through the same table, so two
-  // equal lines (newline included) always share one id. The spellings are
-  // kept in id order for rendering the patch.
+/**
+ * Intern both texts through one shared table: every distinct line gets a
+ * small integer id, equal lines (newline included) always sharing one id,
+ * and the spellings are kept in id order for rendering the patch.
+ */
+function buildIds(oldText, newText) {
   const table = new Map();
   const spellings = [];
-  const lookup = (line) => {
+  const idFor = (line) => {
     let id = table.get(line);
     if (id === undefined) {
       id = spellings.length;
@@ -283,20 +288,45 @@ export function run(input) {
     }
     return id;
   };
-  const encode = (text) => {
+  const encodeText = (text) => {
     const ids = [];
     let cut = 0;
     let nl = text.indexOf('\n');
     while (nl !== -1) {
-      ids.push(lookup(text.slice(cut, nl + 1)));
+      ids.push(idFor(text.slice(cut, nl + 1)));
       cut = nl + 1;
       nl = text.indexOf('\n', cut);
     }
-    if (cut < text.length) ids.push(lookup(text.slice(cut)));
+    if (cut < text.length) ids.push(idFor(text.slice(cut)));
     return Int32Array.from(ids);
   };
-  const a = encode(oldText);
-  const b = encode(newText);
+  return {
+    a: encodeText(oldText),
+    b: encodeText(newText),
+    spellings,
+    distinct: table.size,
+  };
+}
+
+/** makefun-diff 1.0.0's answer for one case's input { old, new }. */
+export function run(input) {
+  const bad =
+    input === null ||
+    typeof input !== 'object' ||
+    typeof input.old !== 'string' ||
+    typeof input.new !== 'string';
+  if (bad) {
+    throw new TypeError('diff: the input is { old, new }, two strings');
+  }
+  const oldText = input.old;
+  const newText = input.new;
+  if (oldText === newText) {
+    const n = countLines(oldText);
+    const head = ['makefun-diff/1', `old=${n}`, `new=${n}`, 'hunks=0', 'deleted=0', 'inserted=0'].join(' ');
+    return head + '\n';
+  }
+
+  const { a, b, spellings, distinct } = buildIds(oldText, newText);
   const N = a.length;
   const M = b.length;
 
@@ -308,9 +338,9 @@ export function run(input) {
 
   const kinds = [];
   const counts = [];
-  pushRun(kinds, counts, KEEP, pre);
-  splitRuns(a, b, pre, N - pre - suf, pre, M - pre - suf, kinds, counts, table.size);
-  pushRun(kinds, counts, KEEP, suf);
+  addRun(kinds, counts, KEEP, pre);
+  splitAndSolve(a, b, pre, N - pre - suf, pre, M - pre - suf, kinds, counts, distinct);
+  addRun(kinds, counts, KEEP, suf);
 
   // Gather the runs into change blocks: a block is the deletions and
   // insertions between two kept stretches, at old line o and new line p.
@@ -328,7 +358,9 @@ export function run(input) {
       continue;
     }
     let blk = blocks[blocks.length - 1];
-    if (blk === undefined || blk.o + blk.dels !== o || blk.p + blk.ins !== p) {
+    const sameBlock =
+      blk !== undefined && blk.o + blk.dels === o && blk.p + blk.ins === p;
+    if (!sameBlock) {
       blk = { o, p, dels: 0, ins: 0 };
       blocks.push(blk);
     }
@@ -349,11 +381,22 @@ export function run(input) {
   for (const blk of blocks) {
     const h = hunks[hunks.length - 1];
     const prevBlk = h === undefined ? undefined : h[h.length - 1];
-    if (prevBlk !== undefined && blk.o - (prevBlk.o + prevBlk.dels) <= 6) h.push(blk);
-    else hunks.push([blk]);
+    if (prevBlk !== undefined && blk.o - (prevBlk.o + prevBlk.dels) <= 6) {
+      h.push(blk);
+    } else {
+      hunks.push([blk]);
+    }
   }
 
-  const out = [`makefun-diff/1 old=${N} new=${M} hunks=${hunks.length} deleted=${deleted} inserted=${inserted}\n`];
+  const head = [
+    'makefun-diff/1',
+    `old=${N}`,
+    `new=${M}`,
+    `hunks=${hunks.length}`,
+    `deleted=${deleted}`,
+    `inserted=${inserted}`,
+  ].join(' ');
+  const out = [head + '\n'];
   // A patch line is its op, the line itself, and "%" on its own line when
   // the line had no newline. Chunks are collected and joined once.
   const emit = (op, line) => {

@@ -8,26 +8,27 @@
 // array. The solver is resolved from this file's own directory, never
 // from the working directory, so the program works from any cwd.
 
-import { readFileSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-import { setFlagsFromString } from 'node:v8';
+import { readFileSync as read, writeFileSync as write } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { setFlagsFromString } from "node:v8";
 
-setFlagsFromString('--no-incremental-marking');
+setFlagsFromString("--no-incremental-marking");
 
 const here = dirname(fileURLToPath(import.meta.url));
-const solverUrl = pathToFileURL(join(here, 'solve.js')).href;
-const { run } = (await import(solverUrl)) as { run: (input: unknown) => unknown };
+const solver = (await import(pathToFileURL(join(here, "solve.js")).href)) as {
+  run: (input: unknown) => unknown;
+};
 
-const inputDir = process.env.MAKEFUN_INPUT_DIR ?? '/input';
-const outputDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+const inDir = process.env.MAKEFUN_INPUT_DIR ?? "/input";
+const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
 
-type Case = { id: string; input: unknown };
-
-const cases = JSON.parse(readFileSync(join(inputDir, 'cases.json'), 'utf8')) as Case[];
-const answers: unknown[] = [];
-for (const c of cases) answers.push(run(c.input));
+const cases = JSON.parse(read(join(inDir, "cases.json"), "utf8")) as {
+  id: string;
+  input: unknown;
+}[];
+const answers = cases.map((c) => solver.run(c.input));
 // Only the answers file itself is written, in place; the output
 // directory is never removed or recreated, so a read-only /bot or a
 // pre-created /output both work.
-writeFileSync(join(outputDir, 'answers.json'), JSON.stringify(answers));
+write(join(outDir, "answers.json"), JSON.stringify(answers));
