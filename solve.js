@@ -1,426 +1,430 @@
 // A faster drop-in for makefun-diff 1.0.0.
 //
-// The answer is byte-identical to the reference on every input. The speed
-// comes from never running the greedy search over the whole text: the case
-// is cut into small independent pieces at points the greedy path is forced
-// to pass through, and the exact Myers search runs on each piece alone. A
-// piece is bounded on both sides by the middle of a long run of consecutive
-// single-occurrence lines that match in order in both texts. Such a run
-// cannot be skipped by any shortest script: stepping into it late means
-// deleting and re-inserting the run lines it jumps over, which costs more
-// than any saving a different resolution of a nearby ambiguity could ever
-// give back, and stepping onto its diagonal early just snakes through the
-// whole run anyway. So every shortest script, the greedy one included,
-// snakes the run from its start, and the cut in its middle is safe. Lines
-// that repeat, blocks that moved, and swapped neighbours never become
-// cuts: they are either dropped when the anchor chain is thinned to an
-// increasing subsequence, or they sit inside a piece where the exact
-// search resolves them with the reference's own tie-break.
+// Same patch as the reference on every input, byte for byte. The work is
+// split before the search runs: the two texts are cut into short pieces
+// at places the greedy path is forced to pass through, and the exact
+// Myers search runs on each piece on its own. A cut sits in the middle of a long run of
+// lines that each occur exactly once in both texts and line up in the
+// same order. No shortest script can jump over such a run — leaping past
+// it would mean deleting its lines and inserting them again, which costs
+// strictly more than any saving a different reading of a nearby ambiguity
+// could repay — so the greedy path snakes the whole run, and cutting in
+// its middle cannot change the script. Lines that repeat, blocks that
+// moved and neighbours that swapped never hold a cut: the anchor chain is
+// first thinned to a longest increasing subsequence, which drops every
+// copy a move or a swap would offer, and those lines fall inside a piece
+// where the exact search settles them under the reference tie-break.
 //
-// A text is cut after every "\n" (a "\r" stays part of its line); a final
-// line with no "\n" is a line too, and the empty text has no lines. The
-// search itself is the reference's: longest common prefix, then longest
-// common suffix, then the greedy forward search, deletion winning every
-// tie with an insertion, no edge diagonal pruned, every run of equal lines
-// followed to its end.
+// A line is the text up to and including its "\n" (a "\r" belongs to the
+// line); a last line without "\n" is a line too, and the empty text has
+// none. The search is the reference's own: shared prefix, then shared
+// suffix, then the greedy forward search, deletion winning each tie with
+// an insertion, no edge diagonal pruned, each run of equal lines followed
+// to its end.
 
-const KEEP = 0, DEL = 1, INS = 2;
+const SAME = 0;
+const GONE = 1;
+const ADDED = 2;
 
-// A run of matched single-occurrence lines must be at least this long to
-// hold a cut, and extra cuts inside a very long run sit at most this far
-// apart, so no piece grows long enough to matter.
-const MIN_RUN = 12;
-const RUN_STEP = 32;
+// An anchor run must hold at least this many lines to carry a cut, and
+// cuts inside one very long run sit at most this many anchors apart, so
+// no piece is left long enough to dominate the time.
+const RUN_AT_LEAST = 12;
+const RUN_CUT_EVERY = 32;
 
-// One flat buffer holds every d-row of the forward search for the piece
-// currently being solved, rows packed triangle by triangle: row d starts
-// at d * (d + 1) / 2 and holds d + 1 slots, one per diagonal. It is grown,
-// keeping what it holds, whenever a piece needs more room.
-let rows = new Int32Array(0);
-let room = 0;
+// How far down a run a cut may sit from the run's start, and how far it
+// must stay from the run's end, so a cut never lands on the run's edge.
+const CUT_INSET = 16;
+const CUT_MARGIN = 5;
 
-function growRows(dMax) {
-  const need = ((dMax + 1) * (dMax + 2)) >> 1;
-  if (need <= room) return;
-  let size = Math.max(1024, room * 2);
-  while (size < need) size *= 2;
-  const grown = new Int32Array(size);
-  grown.set(rows);
-  rows = grown;
-  room = size;
+// The forward search keeps every depth row in one flat Int32Array that
+// lives across pieces: row d starts at d * (d + 1) / 2 and holds d + 1
+// entries, one per diagonal. It only grows, never shrinks.
+let vStore = new Int32Array(0);
+let vRoom = 0;
+
+function triBase(d) {
+  return (d * (d + 1)) >> 1;
 }
 
-/** Append a run to the parallel kind/count lists, joining it with the tail when the kind matches. */
-function addRun(kinds, counts, kind, count) {
-  if (count <= 0) return;
-  const last = kinds.length - 1;
-  if (last >= 0 && kinds[last] === kind) {
-    counts[last] += count;
-  } else {
-    kinds.push(kind);
-    counts.push(count);
+function roomFor(d) {
+  const need = triBase(d + 1);
+  if (need <= vRoom) return;
+  let size = vRoom < 1024 ? 1024 : vRoom * 2;
+  while (size < need) size *= 2;
+  const next = new Int32Array(size);
+  next.set(vStore);
+  vStore = next;
+  vRoom = size;
+}
+
+// One edit script as parallel runs: ops[i] is SAME/GONE/ADDED, lens[i]
+// how many lines it covers. Adjacent runs of one op join into one.
+function newScript() {
+  return { ops: [], lens: [] };
+}
+
+function pushRun(script, op, n) {
+  if (n <= 0) return;
+  const ops = script.ops;
+  const lens = script.lens;
+  const last = ops.length - 1;
+  if (last >= 0 && ops[last] === op) lens[last] += n;
+  else {
+    ops.push(op);
+    lens.push(n);
   }
 }
 
-/**
- * The edit runs of one piece, appended to kinds/counts. a and b are the
- * interned ids of the whole texts; the piece is a[a0 .. a0+n) against
- * b[b0 .. b0+m). Positions inside the search are counts of lines consumed,
- * so the furthest point on a diagonal is a plain x, and y follows as x-k.
- * The choice at each step is the reference's: the deletion when it reaches
- * at least as far into the old text as the insertion, the insertion only
- * when it reaches further. A move past either text's end is no candidate:
- * a deletion needs an old line left (x < n) and an insertion needs its new
- * line to exist, which in the reference's -1 based positions reads as
- * x - k <= m.
- */
-function solvePiece(a, b, a0, n, b0, m, kinds, counts) {
-  if (n === 0 && m === 0) return;
-  let endD = -1;
-  let endK = 0;
-  for (let d = 0; d <= n + m; d++) {
-    growRows(d);
-    const base = (d * (d + 1)) >> 1;
-    const prev = d === 0 ? 0 : ((d - 1) * d) >> 1;
-    let done = false;
-    for (let slot = 0; slot <= d; slot++) {
-      const k = slot * 2 - d;
+// The exact Myers script of one piece, appended to `out`. oldIds/newIds
+// are the interned whole texts; the piece is oldIds[o0 .. o0+oLen)
+// against newIds[n0 .. n0+nLen). Coordinates here are lines consumed, so
+// the furthest point on a diagonal is a plain x and y is x minus the
+// diagonal. At each step the reference's choice is remade: the deletion
+// when it reaches at least as far into the old text as the insertion, the
+// insertion only when it reaches further. A step past either text's end is
+// not a candidate: a deletion needs an old line left (x < oLen) and an
+// insertion needs its new line to exist (x - k <= nLen, the same test the
+// reference makes in its -1-based positions).
+function diffSlice(oldIds, newIds, o0, oLen, n0, nLen, out) {
+  if (oLen === 0 && nLen === 0) return;
+  let endDepth = -1;
+  let endDiag = 0;
+  for (let depth = 0; depth <= oLen + nLen; depth++) {
+    roomFor(depth);
+    const base = triBase(depth);
+    const below = depth === 0 ? 0 : triBase(depth - 1);
+    let reached = false;
+    for (let col = 0; col <= depth; col++) {
+      const diag = col * 2 - depth;
       let x;
-      if (d === 0) {
+      if (depth === 0) {
         x = 0;
       } else {
-        const delPrev = slot > 0 ? rows[prev + slot - 1] : -1;
-        const insPrev = slot < d ? rows[prev + slot] : -1;
-        const canDel = delPrev >= 0 && delPrev < n;
-        const canIns = insPrev >= 0 && insPrev - k <= m;
-        if (!canDel && !canIns) {
-          rows[base + slot] = -1;
+        const fromDel = col > 0 ? vStore[below + col - 1] : -1;
+        const fromIns = col < depth ? vStore[below + col] : -1;
+        const delOk = fromDel >= 0 && fromDel < oLen;
+        const insOk = fromIns >= 0 && fromIns - diag <= nLen;
+        if (!delOk && !insOk) {
+          vStore[base + col] = -1;
           continue;
         }
-        const delX = canDel ? delPrev + 1 : -1;
-        const insX = canIns ? insPrev : -1;
-        x = canDel && (!canIns || delX >= insX) ? delX : insX;
+        const delX = delOk ? fromDel + 1 : -1;
+        const insX = insOk ? fromIns : -1;
+        x = delOk && (!insOk || delX >= insX) ? delX : insX;
       }
-      let y = x - k;
-      while (x < n && y < m && a[a0 + x] === b[b0 + y]) {
+      let y = x - diag;
+      while (x < oLen && y < nLen && oldIds[o0 + x] === newIds[n0 + y]) {
         x++;
         y++;
       }
-      rows[base + slot] = x;
-      if (x >= n && y >= m) {
-        endD = d;
-        endK = k;
-        done = true;
+      vStore[base + col] = x;
+      if (x >= oLen && y >= nLen) {
+        endDepth = depth;
+        endDiag = diag;
+        reached = true;
         break;
       }
     }
-    if (done) break;
+    if (reached) break;
   }
-  if (endD < 0) {
-    throw new Error('diff: the search ended without reaching both ends');
-  }
+  if (endDepth < 0) throw new Error('diff: the search ended without reaching both ends');
 
-  // Walk the stored rows backwards. At each depth the step that produced
-  // the point is re-derived from the row below with the same choice rule
-  // the forward pass used, so the script is the reference's own.
-  const revKind = [];
-  const revCount = [];
-  let d = endD;
-  let k = endK;
-  let x = rows[((d * (d + 1)) >> 1) + ((k + d) >> 1)];
-  while (d > 0) {
-    const prev = ((d - 1) * d) >> 1;
-    const slot = (k + d) >> 1;
-    const delPrev = slot > 0 ? rows[prev + slot - 1] : -1;
-    const insPrev = slot < d ? rows[prev + slot] : -1;
-    const canDel = delPrev >= 0 && delPrev < n;
-    const canIns = insPrev >= 0 && insPrev - k <= m;
-    const delX = canDel ? delPrev + 1 : -1;
-    const insX = canIns ? insPrev : -1;
-    const takeDel = canDel && (!canIns || delX >= insX);
-    const before = takeDel ? delX : insX;
-    const kept = x - before;
+  // Walk the stored rows back down. At each depth the step that made the
+  // point is remade from the row below with the same choice rule the
+  // forward pass used, so the script is the reference's own.
+  const backOps = [];
+  const backLens = [];
+  let depth = endDepth;
+  let diag = endDiag;
+  let x = vStore[triBase(depth) + ((diag + depth) >> 1)];
+  while (depth > 0) {
+    const below = triBase(depth - 1);
+    const col = (diag + depth) >> 1;
+    const fromDel = col > 0 ? vStore[below + col - 1] : -1;
+    const fromIns = col < depth ? vStore[below + col] : -1;
+    const delOk = fromDel >= 0 && fromDel < oLen;
+    const insOk = fromIns >= 0 && fromIns - diag <= nLen;
+    const delX = delOk ? fromDel + 1 : -1;
+    const insX = insOk ? fromIns : -1;
+    const takeDel = delOk && (!insOk || delX >= insX);
+    const afterStep = takeDel ? delX : insX;
+    const kept = x - afterStep;
     if (kept > 0) {
-      revKind.push(KEEP);
-      revCount.push(kept);
+      backOps.push(SAME);
+      backLens.push(kept);
     }
-    revKind.push(takeDel ? DEL : INS);
-    revCount.push(1);
-    x = takeDel ? delPrev : insPrev;
-    k = takeDel ? k - 1 : k + 1;
-    d--;
+    backOps.push(takeDel ? GONE : ADDED);
+    backLens.push(1);
+    x = takeDel ? fromDel : fromIns;
+    diag = takeDel ? diag - 1 : diag + 1;
+    depth--;
   }
   if (x > 0) {
-    revKind.push(KEEP);
-    revCount.push(x);
+    backOps.push(SAME);
+    backLens.push(x);
   }
-  for (let i = revKind.length - 1; i >= 0; i--) {
-    addRun(kinds, counts, revKind[i], revCount[i]);
+  // The steps were gathered from the end backwards; flip them over and
+  // append them in forward order.
+  for (let i = 0, j = backOps.length - 1; i < j; i++, j--) {
+    const t = backOps[i];
+    backOps[i] = backOps[j];
+    backOps[j] = t;
+    const u = backLens[i];
+    backLens[i] = backLens[j];
+    backLens[j] = u;
   }
+  for (let i = 0; i < backOps.length; i++) pushRun(out, backOps[i], backLens[i]);
 }
 
-/**
- * Cut the middle window into pieces and solve each one. The anchors are
- * the lines that occur exactly once in each text of the window, matched
- * between the two; they are thinned to a longest increasing subsequence so
- * a moved block's copies and a swapped pair cannot both stay in, then
- * maximal runs of anchors that sit side by side in both texts are scanned
- * for cuts. A cut is never placed on a repeated line, never on a moved
- * line, and never at either end of its run.
- */
-function splitAndSolve(a, b, a0, n, b0, m, kinds, counts, distinct) {
-  if (n === 0 && m === 0) return;
-  const cntA = new Int32Array(distinct);
-  const cntB = new Int32Array(distinct);
-  for (let i = 0; i < n; i++) {
-    cntA[a[a0 + i]]++;
+// Cut the middle window into pieces and solve each one. The anchors are
+// lines occurring exactly once on each side of the window, paired by
+// their id; the chain is thinned to a longest increasing subsequence of
+// the new positions, so a moved block's copies and a swapped pair cannot
+// both survive, and maximal runs of anchors sitting side by side in both
+// texts are scanned for cuts. A cut never lands on a repeated line, never
+// on a moved line, and never at either end of its run.
+function cutAndDiff(oldIds, newIds, o0, oLen, n0, nLen, out, vocab) {
+  if (oLen === 0 && nLen === 0) return;
+  const tallyOld = new Int32Array(vocab);
+  const tallyNew = new Int32Array(vocab);
+  for (let i = 0; i < oLen; i++) tallyOld[oldIds[o0 + i]]++;
+  for (let j = 0; j < nLen; j++) tallyNew[newIds[n0 + j]]++;
+  const spotNew = new Int32Array(vocab).fill(-1);
+  for (let j = 0; j < nLen; j++) {
+    const id = newIds[n0 + j];
+    if (tallyNew[id] === 1) spotNew[id] = j;
   }
-  for (let j = 0; j < m; j++) {
-    cntB[b[b0 + j]]++;
-  }
-  const posB = new Int32Array(distinct).fill(-1);
-  for (let j = 0; j < m; j++) {
-    const id = b[b0 + j];
-    if (cntB[id] === 1) posB[id] = j;
-  }
-  const ax = [];
-  const ay = [];
-  for (let i = 0; i < n; i++) {
-    const id = a[a0 + i];
-    if (cntA[id] !== 1) continue;
-    const j = posB[id];
+  const px = [];
+  const py = [];
+  for (let i = 0; i < oLen; i++) {
+    const id = oldIds[o0 + i];
+    if (tallyOld[id] !== 1) continue;
+    const j = spotNew[id];
     if (j >= 0) {
-      ax.push(i);
-      ay.push(j);
+      px.push(i);
+      py.push(j);
     }
   }
 
   // Longest increasing subsequence of the new positions, patience style:
-  // tails[t] is the anchor index ending the best chain of length t + 1,
-  // prevIdx chains each anchor back to the one before it in its chain.
-  const tails = [];
-  const prevIdx = new Int32Array(ax.length).fill(-1);
-  for (let t = 0; t < ax.length; t++) {
-    const y = ay[t];
+  // tops[t] is the anchor index ending the best chain of length t + 1,
+  // link chains each anchor back to the one before it in its chain.
+  const tops = [];
+  const link = new Int32Array(px.length).fill(-1);
+  for (let t = 0; t < px.length; t++) {
+    const y = py[t];
     let lo = 0;
-    let hi = tails.length;
+    let hi = tops.length;
     while (lo < hi) {
       const mid = (lo + hi) >> 1;
-      if (ay[tails[mid]] < y) {
-        lo = mid + 1;
-      } else {
-        hi = mid;
-      }
+      if (py[tops[mid]] < y) lo = mid + 1;
+      else hi = mid;
     }
-    if (lo > 0) prevIdx[t] = tails[lo - 1];
-    if (lo === tails.length) {
-      tails.push(t);
-    } else {
-      tails[lo] = t;
-    }
+    if (lo > 0) link[t] = tops[lo - 1];
+    if (lo === tops.length) tops.push(t);
+    else tops[lo] = t;
   }
   const chain = [];
-  let cur = tails.length === 0 ? -1 : tails[tails.length - 1];
+  let cur = tops.length === 0 ? -1 : tops[tops.length - 1];
   while (cur >= 0) {
     chain.push(cur);
-    cur = prevIdx[cur];
+    cur = link[cur];
   }
   chain.reverse();
 
   // The cuts: the window's corners, then one cut per long run of
   // side-by-side anchors, then the far corner.
-  const cuts = [[0, 0]];
-  let runStart = 0;
+  const cutX = [0];
+  const cutY = [0];
+  let runAt = 0;
   for (let t = 1; t <= chain.length; t++) {
-    const cont =
+    const carriesOn =
       t < chain.length &&
-      ax[chain[t]] - ax[chain[t - 1]] === 1 &&
-      ay[chain[t]] - ay[chain[t - 1]] === 1;
-    if (cont) continue;
-    const len = t - runStart;
-    if (len >= MIN_RUN) {
-      let added = 0;
-      for (let s = runStart + 16; s <= runStart + len - 5; s += RUN_STEP) {
-        cuts.push([ax[chain[s]], ay[chain[s]]]);
-        added++;
+      px[chain[t]] - px[chain[t - 1]] === 1 &&
+      py[chain[t]] - py[chain[t - 1]] === 1;
+    if (carriesOn) continue;
+    const span = t - runAt;
+    if (span >= RUN_AT_LEAST) {
+      let placed = 0;
+      let at = runAt + CUT_INSET;
+      while (at <= runAt + span - CUT_MARGIN) {
+        cutX.push(px[chain[at]]);
+        cutY.push(py[chain[at]]);
+        placed++;
+        at += RUN_CUT_EVERY;
       }
-      if (added === 0) {
-        const mid = runStart + (len >> 1);
-        cuts.push([ax[chain[mid]], ay[chain[mid]]]);
+      if (placed === 0) {
+        const mid = runAt + (span >> 1);
+        cutX.push(px[chain[mid]]);
+        cutY.push(py[chain[mid]]);
       }
     }
-    runStart = t;
+    runAt = t;
   }
-  cuts.push([n, m]);
-  for (let s = 1; s < cuts.length; s++) {
-    const x0 = cuts[s - 1][0];
-    const y0 = cuts[s - 1][1];
-    const x1 = cuts[s][0];
-    const y1 = cuts[s][1];
+  cutX.push(oLen);
+  cutY.push(nLen);
+  for (let s = 1; s < cutX.length; s++) {
+    const x0 = cutX[s - 1];
+    const y0 = cutY[s - 1];
+    const x1 = cutX[s];
+    const y1 = cutY[s];
     if (x1 === x0 && y1 === y0) continue;
-    solvePiece(a, b, a0 + x0, x1 - x0, b0 + y0, y1 - y0, kinds, counts);
+    diffSlice(oldIds, newIds, o0 + x0, x1 - x0, n0 + y0, y1 - y0, out);
   }
 }
 
-/** How many lines a text holds, counted without splitting it. */
+// How many lines a text holds, counted without splitting it.
 function countLines(text) {
-  let n = 0;
-  let at = -1;
-  while ((at = text.indexOf('\n', at + 1)) !== -1) n++;
-  if (text.length > 0 && !text.endsWith('\n')) n++;
-  return n;
+  if (text.length === 0) return 0;
+  let total = 1;
+  for (let i = text.indexOf('\n'); i !== -1; i = text.indexOf('\n', i + 1)) total++;
+  return text.endsWith('\n') ? total - 1 : total;
 }
 
-/**
- * Intern both texts through one shared table: every distinct line gets a
- * small integer id, equal lines (newline included) always sharing one id,
- * and the spellings are kept in id order for rendering the patch.
- */
-function buildIds(oldText, newText) {
+// Intern both texts through one shared table: every distinct line gets a
+// small integer, equal lines (newline included) always sharing one id,
+// and the spellings are kept in id order for rendering the patch.
+function internPair(oldText, newText) {
   const table = new Map();
-  const spellings = [];
-  const idFor = (line) => {
+  const spell = [];
+  const idOf = (line) => {
     let id = table.get(line);
     if (id === undefined) {
-      id = spellings.length;
+      id = spell.length;
       table.set(line, id);
-      spellings.push(line);
+      spell.push(line);
     }
     return id;
   };
-  const encodeText = (text) => {
-    const ids = [];
+  const encode = (text) => {
+    const ids = new Int32Array(countLines(text));
     let cut = 0;
-    let nl = text.indexOf('\n');
-    while (nl !== -1) {
-      ids.push(idFor(text.slice(cut, nl + 1)));
+    let slot = 0;
+    for (;;) {
+      const nl = text.indexOf('\n', cut);
+      if (nl === -1) break;
+      ids[slot++] = idOf(text.slice(cut, nl + 1));
       cut = nl + 1;
-      nl = text.indexOf('\n', cut);
     }
-    if (cut < text.length) ids.push(idFor(text.slice(cut)));
-    return Int32Array.from(ids);
+    if (cut < text.length) ids[slot++] = idOf(text.slice(cut));
+    return ids;
   };
-  return {
-    a: encodeText(oldText),
-    b: encodeText(newText),
-    spellings,
-    distinct: table.size,
-  };
+  return { oldIds: encode(oldText), newIds: encode(newText), spell, vocab: table.size };
 }
 
-/** makefun-diff 1.0.0's answer for one case's input { old, new }. */
+// makefun-diff 1.0.0's answer for one case's input { old, new }.
 export function run(input) {
-  const bad =
+  if (
     input === null ||
     typeof input !== 'object' ||
     typeof input.old !== 'string' ||
-    typeof input.new !== 'string';
-  if (bad) {
+    typeof input.new !== 'string'
+  ) {
     throw new TypeError('diff: the input is { old, new }, two strings');
   }
   const oldText = input.old;
   const newText = input.new;
   if (oldText === newText) {
     const n = countLines(oldText);
-    const head = ['makefun-diff/1', `old=${n}`, `new=${n}`, 'hunks=0', 'deleted=0', 'inserted=0'].join(' ');
-    return head + '\n';
+    return `makefun-diff/1 old=${n} new=${n} hunks=0 deleted=0 inserted=0\n`;
   }
 
-  const { a, b, spellings, distinct } = buildIds(oldText, newText);
-  const N = a.length;
-  const M = b.length;
+  const { oldIds, newIds, spell, vocab } = internPair(oldText, newText);
+  const N = oldIds.length;
+  const M = newIds.length;
 
-  // The common prefix, then the common suffix of what is left.
+  // The shared prefix, then the shared suffix of what is left.
   let pre = 0;
-  while (pre < N && pre < M && a[pre] === b[pre]) pre++;
+  while (pre < N && pre < M && oldIds[pre] === newIds[pre]) pre++;
   let suf = 0;
-  while (suf < N - pre && suf < M - pre && a[N - 1 - suf] === b[M - 1 - suf]) suf++;
+  while (suf < N - pre && suf < M - pre && oldIds[N - 1 - suf] === newIds[M - 1 - suf]) suf++;
 
-  const kinds = [];
-  const counts = [];
-  addRun(kinds, counts, KEEP, pre);
-  splitAndSolve(a, b, pre, N - pre - suf, pre, M - pre - suf, kinds, counts, distinct);
-  addRun(kinds, counts, KEEP, suf);
+  const script = newScript();
+  pushRun(script, SAME, pre);
+  cutAndDiff(oldIds, newIds, pre, N - pre - suf, pre, M - pre - suf, script, vocab);
+  pushRun(script, SAME, suf);
 
   // Gather the runs into change blocks: a block is the deletions and
   // insertions between two kept stretches, at old line o and new line p.
-  const blocks = [];
-  let o = 0;
-  let p = 0;
+  const blkOld = [];
+  const blkNew = [];
+  const blkDel = [];
+  const blkIns = [];
   let deleted = 0;
   let inserted = 0;
-  for (let r = 0; r < kinds.length; r++) {
-    const kind = kinds[r];
-    const count = counts[r];
-    if (kind === KEEP) {
-      o += count;
-      p += count;
+  let o = 0;
+  let p = 0;
+  for (let r = 0; r < script.ops.length; r++) {
+    const op = script.ops[r];
+    const n = script.lens[r];
+    if (op === SAME) {
+      o += n;
+      p += n;
       continue;
     }
-    let blk = blocks[blocks.length - 1];
+    const last = blkOld.length - 1;
     const sameBlock =
-      blk !== undefined && blk.o + blk.dels === o && blk.p + blk.ins === p;
+      last >= 0 && blkOld[last] + blkDel[last] === o && blkNew[last] + blkIns[last] === p;
     if (!sameBlock) {
-      blk = { o, p, dels: 0, ins: 0 };
-      blocks.push(blk);
+      blkOld.push(o);
+      blkNew.push(p);
+      blkDel.push(0);
+      blkIns.push(0);
     }
-    if (kind === DEL) {
-      blk.dels += count;
-      o += count;
-      deleted += count;
+    const b = blkOld.length - 1;
+    if (op === GONE) {
+      blkDel[b] += n;
+      o += n;
+      deleted += n;
     } else {
-      blk.ins += count;
-      p += count;
-      inserted += count;
+      blkIns[b] += n;
+      p += n;
+      inserted += n;
     }
   }
 
-  // Blocks at most 6 kept lines apart share one hunk (3 kept lines of
-  // context on each side of a block).
-  const hunks = [];
-  for (const blk of blocks) {
-    const h = hunks[hunks.length - 1];
-    const prevBlk = h === undefined ? undefined : h[h.length - 1];
-    if (prevBlk !== undefined && blk.o - (prevBlk.o + prevBlk.dels) <= 6) {
-      h.push(blk);
+  // Blocks at most 6 kept lines apart share one hunk: a hunk is a
+  // contiguous run of blocks, kept as a [first, last) index pair.
+  const hunkFrom = [];
+  const hunkTo = [];
+  for (let b = 0; b < blkOld.length; b++) {
+    const last = hunkTo.length - 1;
+    const prev = last >= 0 ? hunkTo[last] - 1 : -1;
+    if (prev >= 0 && blkOld[b] - (blkOld[prev] + blkDel[prev]) <= 6) {
+      hunkTo[last] = b + 1;
     } else {
-      hunks.push([blk]);
+      hunkFrom.push(b);
+      hunkTo.push(b + 1);
     }
   }
 
-  const head = [
-    'makefun-diff/1',
-    `old=${N}`,
-    `new=${M}`,
-    `hunks=${hunks.length}`,
-    `deleted=${deleted}`,
-    `inserted=${inserted}`,
-  ].join(' ');
-  const out = [head + '\n'];
-  // A patch line is its op, the line itself, and "%" on its own line when
-  // the line had no newline. Chunks are collected and joined once.
-  const emit = (op, line) => {
-    out.push(op);
-    out.push(line);
-    if (line.charCodeAt(line.length - 1) !== 10) out.push('\n%\n');
+  const parts = [
+    `makefun-diff/1 old=${N} new=${M} hunks=${hunkFrom.length} deleted=${deleted} inserted=${inserted}\n`,
+  ];
+  // One patch line is its op, the line itself, and "%" on its own line
+  // when the line had no newline. Lines are gathered and joined once.
+  const show = (op, line) => {
+    if (line.charCodeAt(line.length - 1) === 10) parts.push(op + line);
+    else parts.push(op + line + '\n%\n');
   };
-  for (const h of hunks) {
-    const first = h[0];
-    const last = h[h.length - 1];
-    const oStart = Math.max(0, first.o - 3);
-    const nStart = first.p - (first.o - oStart);
-    const tail = Math.min(3, N - (last.o + last.dels));
-    const oEnd = last.o + last.dels + tail;
-    const nEnd = last.p + last.ins + tail;
-    out.push(`@ ${oStart + 1} ${oEnd - oStart} ${nStart + 1} ${nEnd - nStart}\n`);
+  for (let h = 0; h < hunkFrom.length; h++) {
+    const first = hunkFrom[h];
+    const last = hunkTo[h] - 1;
+    const oStart = Math.max(0, blkOld[first] - 3);
+    const nStart = blkNew[first] - (blkOld[first] - oStart);
+    const tail = Math.min(3, N - (blkOld[last] + blkDel[last]));
+    const oEnd = blkOld[last] + blkDel[last] + tail;
+    const nEnd = blkNew[last] + blkIns[last] + tail;
+    parts.push(`@ ${oStart + 1} ${oEnd - oStart} ${nStart + 1} ${nEnd - nStart}\n`);
     let at = oStart;
-    for (const blk of h) {
-      for (; at < blk.o; at++) emit('=', spellings[a[at]]);
-      for (let i = 0; i < blk.dels; i++) emit('-', spellings[a[blk.o + i]]);
-      for (let i = 0; i < blk.ins; i++) emit('+', spellings[b[blk.p + i]]);
-      at = blk.o + blk.dels;
+    for (let b = first; b <= last; b++) {
+      for (; at < blkOld[b]; at++) show('=', spell[oldIds[at]]);
+      for (let i = 0; i < blkDel[b]; i++) show('-', spell[oldIds[blkOld[b] + i]]);
+      for (let i = 0; i < blkIns[b]; i++) show('+', spell[newIds[blkNew[b] + i]]);
+      at = blkOld[b] + blkDel[b];
     }
-    for (; at < oEnd; at++) emit('=', spellings[a[at]]);
+    for (; at < oEnd; at++) show('=', spell[oldIds[at]]);
   }
-  return out.join('');
+  return parts.join('');
 }
